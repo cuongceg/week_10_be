@@ -1,109 +1,147 @@
-const express = require('express');
-const mongoose = require('mongoose');
-
+const express = require("express");
+const mongoose = require("mongoose");
+const cors = require("cors");
 const app = express();
+const dotenv = require("dotenv");
+dotenv.config();
+const PORT = process.env.PORT || 3001;
+
+app.use(cors());
 app.use(express.json());
 
-const MONGODB_URI = 'mongodb+srv://20225172:20225172@cluster0.0yzk1rw.mongodb.net/?appName=Cluster0';
-
 mongoose
-  .connect(MONGODB_URI)
-  .then(() => console.log('MongoDB connected'))
-  .catch((err) => {
-    console.error('MongoDB connect error:', err.message);
-    process.exit(1);
-  });
+.connect(process.env.MONGODB_URI || "")
+.then(() => console.log("Connected to MongoDB"))
+.catch((err) => console.error("MongoDB Error:", err));
 
-const userSchema = new mongoose.Schema(
+const emailRegex = /^\S+@\S+\.\S+$/;
+
+const UserSchema = new mongoose.Schema(
   {
-    name: { type: String, required: true, trim: true },
-    email: { type: String, required: true, trim: true, lowercase: true, unique: true },
+    name: {
+      type: String,
+      required: [true, "Tên không được để trống"],
+      minlength: [2, "Tên phải có ít nhất 2 ký tự"],
+      trim: true,
+    },
+    age: {
+      type: Number,
+      required: [true, "Tuổi không được để trống"],
+      min: [0, "Tuổi phải >= 0"],
+      validate: {
+        validator: Number.isInteger,
+        message: "Tuổi phải là số nguyên",
+      },
+    },
+    email: {
+      type: String,
+      required: [true, "Email không được để trống"],
+      match: [emailRegex, "Email không hợp lệ"],
+      trim: true,
+      lowercase: true,
+      unique: true,
+    },
+    address: { type: String, trim: true },
   },
-  { timestamps: true, collection: "cuong.dm225172"}
+  { timestamps: true }
 );
-const User = mongoose.model('User', userSchema);
 
-const isObjectId = (id) => /^[0-9a-fA-F]{24}$/.test(id);
+const User = mongoose.model("User", UserSchema);
 
-//create
-app.post('/api/users', async (req, res, next) => {
+app.get("/api/users", async (req, res) => {
   try {
-    const { name, email } = req.body || {};
-    if (!name || !email) return res.status(400).json({ error: 'BAD_REQUEST', message: 'name & email are required' });
+    const pageRaw = parseInt(req.query.page, 10) || 1;
+    const limitRaw = parseInt(req.query.limit, 10) || 5;
+    const search = (req.query.search || "").trim();
 
-    const user = await User.create({ name, email });
-    res.status(201).json({ data: user });
+    const page = Math.max(1, Math.min(pageRaw, 10_000));
+    const limit = Math.max(1, Math.min(limitRaw, 50));
+
+    const filter =
+      search.length > 0
+        ? {
+            $or: [
+              { name: { $regex: search, $options: "i" } },
+              { email: { $regex: search, $options: "i" } },
+              { address: { $regex: search, $options: "i" } },
+            ],
+          }
+        : {};
+
+    const skip = (page - 1) * limit;
+
+    const [data, total] = await Promise.all([
+      User.find(filter).skip(skip).limit(limit).lean(),
+      User.countDocuments(filter),
+    ]);
+
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+
+    res.json({ page, limit, total, totalPages, data });
+  } catch (err) {
+    res.status(500).json({ error: err.message || "Server error" });
+  }
+});
+
+app.post("/api/users", async (req, res) => {
+  try {
+    const { name, age, email, address } = req.body || {};
+    const payload = {
+      name: typeof name === "string" ? name.trim() : name,
+      age,
+      email: typeof email === "string" ? email.trim().toLowerCase() : email,
+      address: typeof address === "string" ? address.trim() : address,
+    };
+
+    const newUser = await User.create(payload);
+    res.status(201).json({
+      message: "Tạo người dùng thành công",
+      data: newUser,
+    });
   } catch (err) {
     if (err && err.code === 11000) {
-      return res.status(409).json({ error: 'DUPLICATE_EMAIL', message: 'Email already exists' });
+      return res.status(400).json({ error: "Email đã tồn tại" });
     }
-    next(err);
+    res.status(400).json({ error: err.message || "Bad request" });
   }
 });
 
-// read
-app.get('/api/users', async (req, res, next) => {
+app.put("/api/users/:id", async (req, res) => {
   try {
-    const users = await User.find().sort('-createdAt').lean();
-    res.json({ data: users });
-  } catch (err) {
-    next(err);
-  }
-});
-
-//read one through user id
-app.get('/api/users/:id', async (req, res, next) => {
-  try {
-    if (!isObjectId(req.params.id)) return res.status(400).json({ error: 'INVALID_ID' });
-    const user = await User.findById(req.params.id).lean();
-    if (!user) return res.status(404).json({ error: 'NOT_FOUND', message: 'User not found' });
-    res.json({ data: user });
-  } catch (err) {
-    next(err);
-  }
-});
-
-// update
-app.patch('/api/users/:id', async (req, res, next) => {
-  try {
-    if (!isObjectId(req.params.id)) return res.status(400).json({ error: 'INVALID_ID' });
-    const { name, email } = req.body || {};
-    if (!name && !email) return res.status(400).json({ error: 'BAD_REQUEST', message: 'Nothing to update' });
-
-    const user = await User.findOneAndUpdate(
-      { _id: req.params.id },
-      { $set: { ...(name && { name }), ...(email && { email }) } },
-      { new: true, runValidators: true }
-    ).lean();
-
-    if (!user) return res.status(404).json({ error: 'NOT_FOUND', message: 'User not found' });
-    res.json({ data: user });
-  } catch (err) {
-    if (err && err.code === 11000) {
-      return res.status(409).json({ error: 'DUPLICATE_EMAIL', message: 'Email already exists' });
+    const { id } = req.params;
+    const { name, age, email, address } = req.body;
+    const updatedUser = await User.findByIdAndUpdate(
+      id,
+      { name, age, email, address },
+      { new: true, runValidators: true } // Quan trọng
+    );
+    if (!updatedUser) {
+      return res.status(404).json({ error: "Không tìm thấy người dùng" });
     }
-    next(err);
-  }
-});
-
-// delete
-app.delete('/api/users/:id', async (req, res, next) => {
-  try {
-    if (!isObjectId(req.params.id)) return res.status(400).json({ error: 'INVALID_ID' });
-    const del = await User.findByIdAndDelete(req.params.id).lean();
-    if (!del) return res.status(404).json({ error: 'NOT_FOUND', message: 'User not found' });
-    res.json({ message: 'Deleted' });
+    res.json({
+      message: "Cập nhật người dùng thành công",
+      data: updatedUser
+    });
   } catch (err) {
-    next(err);
+    res.status(400).json({ error: err.message });
   }
 });
 
-app.use((req, res) => res.status(404).json({ error: 'NOT_FOUND', path: req.originalUrl }));
+app.delete("/api/users/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
 
-app.use((err, req, res, next) => {
-  console.error('Error:', err);
-  res.status(500).json({ error: 'INTERNAL_ERROR', message: err.message || 'Something went wrong' });
+    const deletedUser = await User.findByIdAndDelete(id);
+    if (!deletedUser) {
+      return res.status(404).json({ error: "Không tìm thấy người dùng" });
+    }
+    res.json({ message: "Xóa người dùng thành công" });
+  } catch (err) {
+    res.status(400).json({ error: err.message || "Bad request" });
+  }
 });
 
-const PORT = 5000;
-app.listen(PORT, () => console.log(`http://localhost:${PORT}`));
+app.listen(PORT, () => {
+  console.log(`Server running on http://localhost:${PORT}`);
+  console.log("Endpoints: GET/POST /api/users, PUT/DELETE /api/users/:id");
+});
